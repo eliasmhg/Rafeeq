@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="36dp"
+    android:height="36dp"
+    android:viewportWidth="36"
+    android:viewportHeight="36">
+    <!-- Rafeeq personal emerald-teal voiceprint emblem (distinct from upstream AirPilot glider) -->
+    <path
+        android:fillColor="#064E3B"
+        android:strokeColor="#2DD4BF"
+        android:strokeWidth="1.6"
+        android:pathData="M18,3 C26.28,3 33,9.72 33,18 C33,26.28 26.28,33 18,33 C9.72,33 3,26.28 3,18 C3,9.72 9.72,3 18,3 Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4"
+        android:pathData="M10,15 L10,21 M14,12 L14,24 M18,9.5 L18,26.5 M22,12 L22,24 M26,15 L26,21" />
+</vector>
