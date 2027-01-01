@@ -235,4 +235,99 @@ class RafeeqPersonalFeaturesTest {
         // On API 30 (< S), BLE_HEADSET constant check is guarded off
         assertTrue(AudioStreamer.shouldPreferBuiltinSpeaker(withBleHeadset, sdkInt = 30))
     }
+
+    @Test
+    fun `LiveOwnerVoiceGate emits enough trailing silence for Gemini Live VAD and suppresses loudspeaker echo without blocking owner`() {
+        // Must exceed Gemini Live's 450 ms silenceDurationMs so turns always finalize on first attempt.
+        val trailingMs = LiveOwnerVoiceGate.TRAILING_SILENCE_FORWARD_CHUNKS * 32
+        assertTrue("Trailing silence ($trailingMs ms) must exceed 450 ms Gemini VAD", trailingMs >= 600)
+
+        val owner = makeVec(401)
+        val assistantVoice = makeVec(909)
+        val profile = VoiceprintMatcher.calibrateOwnerVoice(
+            listOf(
+                makeTemplate(1, blend(owner, makeVec(402), 0.05f)),
+                makeTemplate(2, blend(owner, makeVec(403), 0.05f)),
+                makeTemplate(3, blend(owner, makeVec(404), 0.05f)),
+            ),
+        ).getOrThrow()
+
+        var nowMs = 10_000L
+        var simulatedVad = 0f
+        var simulatedSpeaker = assistantVoice
+        val forwarded = mutableListOf<ByteArray>()
+        val events = mutableListOf<LiveOwnerVoiceGate.GateEvent>()
+
+        val gate = LiveOwnerVoiceGate(
+            profile = profile,
+            sensitivity = VoiceprintMatcher.WakeSensitivity.BALANCED,
+            vad = object : LiveOwnerVoiceGate.VadScorer {
+                override fun speechProbability(pcm512: ShortArray): Float = simulatedVad
+                override fun resetState() = Unit
+                override fun close() = Unit
+            },
+            embedder = object : LiveOwnerVoiceGate.SpeakerEmbedder {
+                override fun extract(pcm16k: ShortArray): VoiceprintMatcher.EnrolledTemplate =
+                    makeTemplate(9, simulatedSpeaker)
+                override fun close() = Unit
+            },
+            onForwardAudio = { forwarded += it },
+            onGateEvent = { events += it },
+            clockMs = { nowMs },
+        )
+
+        val speechFrame = ShortArray(LiveOwnerVoiceGate.CHUNK_SAMPLES) { 2500 }
+        val silenceFrame = ShortArray(LiveOwnerVoiceGate.CHUNK_SAMPLES) { 0 }
+
+        // 1. Assistant plays audio on external loudspeaker -> mic picks up assistant echo.
+        // Gate must discard echo WITHOUT locking into STRANGER_BLOCKED!
+        gate.notifyAssistantAudioPlayback(1_000L)
+        simulatedSpeaker = assistantVoice
+        simulatedVad = 0.90f
+        repeat(28) {
+            nowMs += 32L
+            gate.processSamples(speechFrame)
+        }
+        assertTrue("Assistant loudspeaker echo must not be forwarded", forwarded.isEmpty())
+        assertFalse(
+            "Assistant loudspeaker echo must NOT trip STRANGER_BLOCKED",
+            events.any { it.state == LiveOwnerVoiceGate.GateState.STRANGER_BLOCKED },
+        )
+        assertTrue(
+            "Gate must remain open for owner barge-in (IDLE or VERIFYING), got ${gate.currentState()}",
+            gate.currentState() == LiveOwnerVoiceGate.GateState.IDLE ||
+                gate.currentState() == LiveOwnerVoiceGate.GateState.VERIFYING,
+        )
+
+        // 2. Owner immediately speaks right after (or barges in) -> accepted on first try!
+        simulatedSpeaker = blend(owner, makeVec(405), 0.12f)
+        simulatedVad = 0.88f
+        repeat(28) {
+            nowMs += 32L
+            gate.processSamples(speechFrame)
+        }
+        assertEquals(LiveOwnerVoiceGate.GateState.OWNER_ACTIVE, gate.currentState())
+        assertTrue("Owner speech must be forwarded immediately", forwarded.isNotEmpty())
+
+        // 3. Natural ~500 ms pause mid-command (16 chunks * 32 ms = 512 ms) must keep OWNER_ACTIVE!
+        simulatedVad = 0.05f
+        repeat(16) {
+            nowMs += 32L
+            gate.processSamples(silenceFrame)
+        }
+        assertEquals(
+            "512 ms natural pause should not prematurely cut off owner",
+            LiveOwnerVoiceGate.GateState.OWNER_ACTIVE,
+            gate.currentState(),
+        )
+
+        // 4. Full silence (> 768 ms) ends utterance cleanly and returns to IDLE.
+        repeat(12) {
+            nowMs += 32L
+            gate.processSamples(silenceFrame)
+        }
+        assertEquals(LiveOwnerVoiceGate.GateState.IDLE, gate.currentState())
+
+        gate.close()
+    }
 }

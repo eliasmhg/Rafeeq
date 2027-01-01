@@ -554,6 +554,9 @@ class AgentForegroundService : Service() {
                                         liveTransport?.sendAudioChunk(verifiedPcm)
                                     },
                                     onGateEvent = { event ->
+                                        if (event.state == LiveOwnerVoiceGate.GateState.OWNER_ACTIVE) {
+                                            audioStreamer?.flushPlayback()
+                                        }
                                         main.post {
                                             if (active !== this@AgentForegroundService) return@post
                                             when (event.state) {
@@ -632,6 +635,8 @@ class AgentForegroundService : Service() {
                 }
 
                 override fun onAudioOut(pcm24k: ByteArray) {
+                    val durationMs = ((pcm24k.size / 2L) * 1000L / AudioStreamer.OUT_SAMPLE_RATE).coerceAtLeast(1L)
+                    ownerVoiceGate?.notifyAssistantAudioPlayback(durationMs)
                     VoiceLevels.pushPcm16(pcm24k, AudioStreamer.OUT_SAMPLE_RATE)
                     audioStreamer?.playPcm24k(pcm24k)
                 }

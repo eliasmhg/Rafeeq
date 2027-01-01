@@ -124,9 +124,11 @@ class AudioStreamer(
 
     @SuppressLint("MissingPermission")
     private fun openRecorderWithFallback(bufSize: Int): AudioRecord? {
+        // Prefer VOICE_RECOGNITION so live mic audio matches WakeWordSetupActivity enrollment
+        // (clean wideband 16 kHz without narrowband telephone EQ distorting speaker embeddings).
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.MIC,
         )
         for (source in sources) {

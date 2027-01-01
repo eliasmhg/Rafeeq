@@ -62,6 +62,8 @@ class WakeProfileStore(context: Context) {
 
     fun hasEnrolledProfile(): Boolean = profileFile.exists() && profileFile.length() > 0L
 
+    fun profileLastModified(): Long = if (profileFile.exists()) profileFile.lastModified() else 0L
+
     fun hasMultiSentenceVoiceprint(): Boolean = (loadProfile()?.ownerVoiceSamples ?: 0) >= 3
 
     fun saveProfile(profile: VoiceprintMatcher.CalibratedProfile, pcmClips: List<ShortArray> = emptyList()) {

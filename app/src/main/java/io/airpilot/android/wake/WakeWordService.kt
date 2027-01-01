@@ -253,10 +253,12 @@ class WakeWordService : Service() {
         if (listenJob?.isActive == true) return
         listenJob = scope.launch {
             val store = WakeProfileStore(applicationContext)
-            val profile = store.loadProfile() ?: run {
+            var profile = store.loadProfile() ?: run {
                 stopSelf()
                 return@launch
             }
+            var profileMtime = store.profileLastModified()
+            var lastProfileCheckMs = System.currentTimeMillis()
             val vad = vadEngine ?: runCatching {
                 SileroVadEngine(WakeModelManager.modelFile(applicationContext, WakeModelManager.SILERO_VAD_FILE))
             }.onFailure { err ->
@@ -295,10 +297,23 @@ class WakeWordService : Service() {
             var silenceChunks = 0
             var skipUntilSilence = false
             var quietResetChunks = 0
+            var consecutiveZeroFrames = 0
             var lastTriggerMs = 0L
 
             try {
                 while (isActive && !paused) {
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastProfileCheckMs >= 4_000L) {
+                        lastProfileCheckMs = nowMs
+                        val latestMtime = store.profileLastModified()
+                        if (latestMtime != profileMtime && latestMtime > 0L) {
+                            store.loadProfile()?.let { refreshed ->
+                                profile = refreshed
+                                profileMtime = latestMtime
+                            }
+                        }
+                    }
+
                     // Back off cleanly during phone calls or when an active session holds the mic.
                     val inCall = audioMgr?.mode == AudioManager.MODE_IN_CALL ||
                         audioMgr?.mode == AudioManager.MODE_IN_COMMUNICATION
@@ -308,6 +323,7 @@ class WakeWordService : Service() {
                             recorder = null
                         }
                         isListening = false
+                        consecutiveZeroFrames = 0
                         delay(800L)
                         continue
                     }
@@ -327,6 +343,7 @@ class WakeWordService : Service() {
                         }
                         vad.resetState()
                         recorder = candidate
+                        consecutiveZeroFrames = 0
                         isListening = true
                     }
 
@@ -336,6 +353,29 @@ class WakeWordService : Service() {
                         continue
                     }
                     if (read < CHUNK_SAMPLES) continue
+
+                    // Detect Android mic silencing (e.g. another app holding RECORD_AUDIO feeds all-zeros).
+                    var allZero = true
+                    for (i in 0 until CHUNK_SAMPLES) {
+                        if (chunk[i].toInt() != 0) {
+                            allZero = false
+                            break
+                        }
+                    }
+                    if (allZero) {
+                        consecutiveZeroFrames++
+                        if (consecutiveZeroFrames >= 60) {
+                            Log.w("AirPilot", "WakeWordService detected silenced mic (all-zero frames); reopening AudioRecord")
+                            recorder?.let { runCatching { it.stop(); it.release() } }
+                            recorder = null
+                            isListening = false
+                            consecutiveZeroFrames = 0
+                            delay(600L)
+                        }
+                        continue
+                    } else {
+                        consecutiveZeroFrames = 0
+                    }
 
                     val prob = runCatching { vad.speechProbability(chunk) }.getOrDefault(0f)
                     if (skipUntilSilence) {
@@ -354,7 +394,7 @@ class WakeWordService : Service() {
                             preRollIdx = (preRollIdx + 1) % PRE_ROLL_SAMPLES
                             if (preRollIdx == 0) preRollFilled = true
                         }
-                        if (prob >= 0.45f) {
+                        if (prob >= 0.40f) {
                             inSpeech = true
                             silenceChunks = 0
                             utterance.clear()
@@ -366,7 +406,7 @@ class WakeWordService : Service() {
                         }
                     } else {
                         for (s in chunk) utterance.add(s)
-                        if (prob < 0.35f) silenceChunks++ else silenceChunks = 0
+                        if (prob < 0.30f) silenceChunks++ else silenceChunks = 0
                         val timedOut = utterance.size >= MAX_UTTERANCE_SAMPLES
                         if (timedOut && silenceChunks < END_SILENCE_CHUNKS) {
                             // Continuous Speech Guard: ongoing conversation — discard instead of slicing mid-sentence!
@@ -408,6 +448,9 @@ class WakeWordService : Service() {
                                         paused = true
                                         if (store.isChimeEnabled()) WakeChimePlayer.play()
                                         launchLiveAssistant()
+                                        // Watchdog: if Android blocked background launch or session failed to start,
+                                        // automatically resume listening instead of staying paused forever.
+                                        scheduleResumeListening(3_500L)
                                         break
                                     }
                                 }

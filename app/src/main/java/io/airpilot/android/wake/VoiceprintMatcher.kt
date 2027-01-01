@@ -398,7 +398,7 @@ object VoiceprintMatcher {
             normSentenceCentroid
         }
 
-        val ownerThreshold = (minPairSim - 0.08f).coerceIn(0.56f, 0.84f)
+        val ownerThreshold = (minPairSim - 0.14f).coerceIn(0.45f, 0.66f)
         val base = existingProfile ?: CalibratedProfile(
             phraseName = "يا رفيق",
             templates = samples,
@@ -423,11 +423,15 @@ object VoiceprintMatcher {
     /**
      * Phrase-independent speaker verification used to gate live voice commands so
      * ONLY the enrolled owner's voice is forwarded to Gemini Live or executed.
+     *
+     * @param thresholdDelta Optional negative hysteresis (e.g. `-0.06f`) while an already-verified
+     * owner continues speaking, preventing room reverb or breath pauses from chopping mid-sentence.
      */
     fun verifySpeaker(
         candidate: EnrolledTemplate,
         profile: CalibratedProfile,
         sensitivity: WakeSensitivity = WakeSensitivity.BALANCED,
+        thresholdDelta: Float = 0f,
     ): SpeakerVerifyResult {
         val ownerCentroid = if (profile.ownerVoiceCentroid.isNotEmpty()) {
             profile.ownerVoiceCentroid
@@ -438,19 +442,21 @@ object VoiceprintMatcher {
             return SpeakerVerifyResult(
                 accepted = false,
                 similarity = 0f,
-                threshold = 0.65f,
+                threshold = 0.56f,
                 reason = "بصمة صوت غير مكتملة",
             )
         }
 
-        // If user enrolled multi-sentence owner voiceprint, use its calibrated threshold;
-        // otherwise use a slightly relaxed wake-phrase centroid floor so varied commands still pass for the owner.
+        // openWakeWord 96-D embeddings encode both phonetic content and speaker timbre, so
+        // arbitrary Arabic commands naturally score lower than repeating the exact wake phrase.
+        // Cap the base threshold so quiet-room enrollment never locks out the real owner.
         val baseThreshold = if (profile.ownerVoiceSamples >= 3) {
-            profile.ownerVoiceThreshold
+            profile.ownerVoiceThreshold.coerceIn(0.45f, 0.66f)
         } else {
-            (profile.speakerThreshold - 0.05f).coerceIn(0.52f, 0.80f)
+            (profile.speakerThreshold - 0.14f).coerceIn(0.44f, 0.62f)
         }
-        val effThreshold = (baseThreshold + sensitivity.speakerFloorOffset).coerceIn(0.48f, 0.88f)
+        val effThreshold = (baseThreshold + sensitivity.speakerFloorOffset + thresholdDelta)
+            .coerceIn(0.40f, 0.78f)
         val speakerSim = cosineSimilarity(candidate.speakerCentroid, ownerCentroid)
 
         val maxImpostorSim = if (profile.impostorCentroids.isNotEmpty()) {

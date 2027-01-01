@@ -16,3 +16,5 @@
 }
 -keep class ai.onnxruntime.** { *; }
 -dontwarn ai.onnxruntime.**
+-keep class io.airpilot.android.wake.** { *; }
+-keep class io.airpilot.android.capture.** { *; }

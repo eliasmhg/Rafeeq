@@ -27,6 +27,7 @@ class LiveOwnerVoiceGate(
     private val embedder: SpeakerEmbedder,
     private val onForwardAudio: (ByteArray) -> Unit,
     private val onGateEvent: (GateEvent) -> Unit = {},
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) : AutoCloseable {
 
     interface VadScorer : AutoCloseable {
@@ -49,15 +50,19 @@ class LiveOwnerVoiceGate(
     companion object {
         const val CHUNK_SAMPLES = SileroVadEngine.CHUNK_SAMPLES // 512 samples = 32 ms at 16 kHz
         private const val PRE_ROLL_SAMPLES = 5_120 // 320 ms
-        private const val VERIFY_WINDOW_SAMPLES = 10_240 // 640 ms speech before initial decision
-        private const val MIN_SHORT_UTTERANCE_SAMPLES = 5_120 // 320 ms minimum utterance on quick stop
-        private const val REVERIFY_INTERVAL_SAMPLES = 25_600 // 1.6 s periodic speaker re-check
+        private const val VERIFY_WINDOW_SAMPLES = 8_192 // 512 ms speech before initial decision
+        private const val MIN_SHORT_UTTERANCE_SAMPLES = 4_800 // 300 ms minimum utterance on quick stop
+        private const val REVERIFY_INTERVAL_SAMPLES = 41_600 // ~2.6 s periodic speaker re-check
         private const val REVERIFY_WINDOW_SAMPLES = 12_800 // 800 ms rolling window for re-check
-        private const val END_SILENCE_CHUNKS = 10 // ~320 ms silence ends utterance
-        private const val BLOCKED_RESET_SILENCE_CHUNKS = 11 // ~352 ms silence clears stranger block
-        private const val VAD_ONSET_THRESHOLD = 0.45f
-        private const val VAD_HOLD_THRESHOLD = 0.30f
-        private const val TRAILING_SILENCE_FORWARD_CHUNKS = 12 // send 384 ms trailing silence so Gemini VAD endpoints cleanly
+        private const val REVERIFY_HYSTERESIS = -0.06f // gentler threshold while already verified as owner
+        private const val VERIFY_END_SILENCE_CHUNKS = 10 // ~320 ms silence closes short verifying clip
+        private const val OWNER_END_SILENCE_CHUNKS = 24 // ~768 ms natural pause tolerance while owner speaks
+        private const val BLOCKED_RESET_SILENCE_CHUNKS = 10 // ~320 ms silence clears stranger block
+        private const val VAD_ONSET_THRESHOLD = 0.38f
+        private const val VAD_HOLD_THRESHOLD = 0.24f
+        // Gemini Live VAD uses silenceDurationMs=450; send 640 ms (20 * 32 ms) so turns ALWAYS finalize cleanly!
+        internal const val TRAILING_SILENCE_FORWARD_CHUNKS = 20
+        private const val ASSISTANT_ECHO_TAIL_MS = 260L
 
         fun wrapSilero(engine: SileroVadEngine): VadScorer = object : VadScorer {
             override fun speechProbability(pcm512: ShortArray): Float = engine.speechProbability(pcm512)
@@ -95,12 +100,28 @@ class LiveOwnerVoiceGate(
     private val pendingSamples = ArrayList<Short>(VERIFY_WINDOW_SAMPLES + PRE_ROLL_SAMPLES)
     private val rollingOwnerSamples = ArrayList<Short>(REVERIFY_WINDOW_SAMPLES * 2)
     private var samplesSinceReverify = 0
+    private var consecutiveReverifyMisses = 0
     private var silenceChunks = 0
+    private var assistantPlaybackUntilMs = 0L
     private var closed = false
 
     private val silenceChunkBytes = ByteArray(CHUNK_SAMPLES * 2)
 
     fun currentState(): GateState = synchronized(lock) { state }
+
+    /**
+     * Notifies the gate that Gemini is actively playing audio over the external loudspeaker.
+     * Prevents loudspeaker echo of the assistant's own voice from tripping `STRANGER_BLOCKED`
+     * and locking out the owner when they reply right after (or barge in).
+     */
+    fun notifyAssistantAudioPlayback(durationMs: Long) = synchronized(lock) {
+        if (closed || durationMs <= 0L) return@synchronized
+        val now = clockMs()
+        val base = maxOf(now, assistantPlaybackUntilMs)
+        assistantPlaybackUntilMs = base + durationMs + ASSISTANT_ECHO_TAIL_MS
+    }
+
+    private fun isAssistantPlaybackActiveLocked(): Boolean = clockMs() < assistantPlaybackUntilMs
 
     /** Feeds arbitrary-length 16 kHz mono PCM16LE bytes (e.g. 40 ms chunks from AudioStreamer). */
     fun processPcm16Bytes(pcmBytes: ByteArray) {
@@ -139,7 +160,7 @@ class LiveOwnerVoiceGate(
                 for (s in frame) pendingSamples.add(s)
                 if (prob < VAD_HOLD_THRESHOLD) silenceChunks++ else silenceChunks = 0
 
-                val speechEnded = silenceChunks >= END_SILENCE_CHUNKS
+                val speechEnded = silenceChunks >= VERIFY_END_SILENCE_CHUNKS
                 val readyForCheck = pendingSamples.size >= VERIFY_WINDOW_SAMPLES + PRE_ROLL_SAMPLES ||
                     (speechEnded && pendingSamples.size >= MIN_SHORT_UTTERANCE_SAMPLES)
 
@@ -154,6 +175,8 @@ class LiveOwnerVoiceGate(
                     val verify = VoiceprintMatcher.verifySpeaker(candidate, profile, sensitivity)
                     if (verify.accepted) {
                         state = GateState.OWNER_ACTIVE
+                        assistantPlaybackUntilMs = 0L // Owner barge-in takes priority
+                        consecutiveReverifyMisses = 0
                         onGateEvent(GateEvent(GateState.OWNER_ACTIVE, verify.similarity, verify.reason))
                         // Flush buffered utterance from the first syllable so Gemini misses nothing.
                         forwardInChunks(pcm)
@@ -166,6 +189,9 @@ class LiveOwnerVoiceGate(
                             emitTrailingSilence()
                             resetToIdleLocked()
                         }
+                    } else if (isAssistantPlaybackActiveLocked()) {
+                        // Loudspeaker echo of Gemini's own voice: discard silently without locking out the owner.
+                        resetToIdleLocked()
                     } else {
                         pendingSamples.clear()
                         state = if (speechEnded) GateState.IDLE else GateState.STRANGER_BLOCKED
@@ -190,24 +216,42 @@ class LiveOwnerVoiceGate(
                 samplesSinceReverify += CHUNK_SAMPLES
                 if (prob < VAD_HOLD_THRESHOLD) silenceChunks++ else silenceChunks = 0
 
-                if (silenceChunks >= END_SILENCE_CHUNKS) {
+                if (silenceChunks >= OWNER_END_SILENCE_CHUNKS) {
                     emitTrailingSilence()
                     resetToIdleLocked()
                     return
                 }
 
-                // Periodic mid-utterance check blocks another person cutting in during a long turn.
-                if (samplesSinceReverify >= REVERIFY_INTERVAL_SAMPLES && rollingOwnerSamples.size >= REVERIFY_WINDOW_SAMPLES) {
+                // Periodic mid-utterance check blocks another person cutting in during a long turn,
+                // using continuation hysteresis + 2 consecutive misses (or explicit impostor match)
+                // so normal voice variation or room echo never chops the owner mid-sentence.
+                if (samplesSinceReverify >= REVERIFY_INTERVAL_SAMPLES &&
+                    rollingOwnerSamples.size >= REVERIFY_WINDOW_SAMPLES &&
+                    !isAssistantPlaybackActiveLocked()
+                ) {
                     samplesSinceReverify = 0
                     val window = ShortArray(rollingOwnerSamples.size) { rollingOwnerSamples[it] }
                     val candidate = runCatching { embedder.extract(window) }.getOrNull()
                     if (candidate != null) {
-                        val verify = VoiceprintMatcher.verifySpeaker(candidate, profile, sensitivity)
-                        if (!verify.accepted) {
-                            state = GateState.STRANGER_BLOCKED
-                            silenceChunks = 0
-                            rollingOwnerSamples.clear()
-                            onGateEvent(GateEvent(GateState.STRANGER_BLOCKED, verify.similarity, verify.reason))
+                        val verify = VoiceprintMatcher.verifySpeaker(
+                            candidate = candidate,
+                            profile = profile,
+                            sensitivity = sensitivity,
+                            thresholdDelta = REVERIFY_HYSTERESIS,
+                        )
+                        if (verify.accepted) {
+                            consecutiveReverifyMisses = 0
+                        } else {
+                            consecutiveReverifyMisses++
+                            val explicitImpostor = verify.impostorSimilarity > 0f &&
+                                verify.similarity < verify.impostorSimilarity + 0.04f
+                            if (explicitImpostor || consecutiveReverifyMisses >= 2) {
+                                state = GateState.STRANGER_BLOCKED
+                                silenceChunks = 0
+                                consecutiveReverifyMisses = 0
+                                rollingOwnerSamples.clear()
+                                onGateEvent(GateEvent(GateState.STRANGER_BLOCKED, verify.similarity, verify.reason))
+                            }
                         }
                     }
                 }
@@ -263,6 +307,7 @@ class LiveOwnerVoiceGate(
         state = GateState.IDLE
         silenceChunks = 0
         samplesSinceReverify = 0
+        consecutiveReverifyMisses = 0
         pendingSamples.clear()
         rollingOwnerSamples.clear()
         resetPreRollLocked()
