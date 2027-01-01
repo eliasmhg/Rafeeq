@@ -11,6 +11,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -903,6 +904,14 @@ class SpotlightCopilotActivity : ComponentActivity() {
                 runOnUiThread {
                     if (status == TextToSpeech.SUCCESS) {
                         ttsReady = true
+                        runCatching {
+                            tts?.setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build(),
+                            )
+                        }
                         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                             override fun onStart(utteranceId: String?) {
                                 runOnUiThread {

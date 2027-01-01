@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Rect
+import android.media.AudioAttributes
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -24,6 +25,7 @@ import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
+import java.util.Locale
 import io.airpilot.android.ArabicLocale
 import io.airpilot.android.R
 import io.airpilot.android.agent.AgentOrchestrator
@@ -332,7 +334,19 @@ class AgentForegroundService : Service() {
             }
 
             if (config.speakReplies && mode == SessionMode.SMART_VISION) {
-                tts = TextToSpeech(this) { /* ready on callback */ }
+                tts = TextToSpeech(this) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        runCatching {
+                            tts?.setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build(),
+                            )
+                            tts?.language = Locale.forLanguageTag("ar")
+                        }
+                    }
+                }
             }
 
             val customProfile = CustomControlStore(this).load()
@@ -582,7 +596,7 @@ class AgentForegroundService : Service() {
                         ov.setPillState(activeIdleLabel, 0xff2dd4bf.toInt())
                         _status.value = activeIdleLabel
                     }
-                    audioStreamer = AudioStreamer(scope) { pcm ->
+                    audioStreamer = AudioStreamer(scope, this@AgentForegroundService) { pcm ->
                         VoiceLevels.pushPcm16(pcm, AudioStreamer.IN_SAMPLE_RATE)
                         val activeGate = ownerVoiceGate
                         if (activeGate != null) {

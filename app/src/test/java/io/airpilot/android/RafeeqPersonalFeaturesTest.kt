@@ -3,6 +3,8 @@
 
 package io.airpilot.android
 
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import io.airpilot.android.agent.AgentAction
 import io.airpilot.android.agent.CustomCommandKind
 import io.airpilot.android.agent.CustomControlProfile
@@ -11,6 +13,7 @@ import io.airpilot.android.agent.CustomVoiceCommand
 import io.airpilot.android.agent.DialectStyle
 import io.airpilot.android.agent.InstantCommands
 import io.airpilot.android.agent.MatchedCustomCommand
+import io.airpilot.android.capture.AudioStreamer
 import io.airpilot.android.providers.ProviderConfig
 import io.airpilot.android.providers.ProviderType
 import io.airpilot.android.wake.LiveOwnerVoiceGate
@@ -201,5 +204,35 @@ class RafeeqPersonalFeaturesTest {
 
         val duplicate = cfg.copy(geminiBackupApiKey = "AIzaPrimaryKey123456789")
         assertEquals("", duplicate.effectiveGeminiBackupKey())
+    }
+
+    @Test
+    fun `AudioStreamer uses loudspeaker media usage instead of call earpiece`() {
+        assertEquals(AudioAttributes.USAGE_MEDIA, AudioStreamer.PLAYBACK_USAGE)
+        assertEquals(AudioAttributes.CONTENT_TYPE_SPEECH, AudioStreamer.PLAYBACK_CONTENT_TYPE)
+        assertTrue(AudioStreamer.PLAYBACK_USAGE != AudioAttributes.USAGE_VOICE_COMMUNICATION)
+    }
+
+    @Test
+    fun `AudioStreamer pins builtin loudspeaker only when no external headset or Bluetooth is connected`() {
+        val phoneOnly = listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+        )
+        assertTrue(AudioStreamer.shouldPreferBuiltinSpeaker(phoneOnly, sdkInt = 34))
+
+        val withBluetooth = phoneOnly + AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        assertFalse(AudioStreamer.shouldPreferBuiltinSpeaker(withBluetooth, sdkInt = 34))
+
+        val withWiredHeadset = phoneOnly + AudioDeviceInfo.TYPE_WIRED_HEADSET
+        assertFalse(AudioStreamer.shouldPreferBuiltinSpeaker(withWiredHeadset, sdkInt = 34))
+
+        val withUsbHeadset = phoneOnly + AudioDeviceInfo.TYPE_USB_HEADSET
+        assertFalse(AudioStreamer.shouldPreferBuiltinSpeaker(withUsbHeadset, sdkInt = 34))
+
+        val withBleHeadset = phoneOnly + AudioDeviceInfo.TYPE_BLE_HEADSET
+        assertFalse(AudioStreamer.shouldPreferBuiltinSpeaker(withBleHeadset, sdkInt = 34))
+        // On API 30 (< S), BLE_HEADSET constant check is guarded off
+        assertTrue(AudioStreamer.shouldPreferBuiltinSpeaker(withBleHeadset, sdkInt = 30))
     }
 }
